@@ -219,6 +219,7 @@ export default function HomePage() {
 
       const decoder = new TextDecoder();
       let buffer = "";
+      let receivedTerminal = false;
 
       while (true) {
         const { done, value } = await reader.read();
@@ -261,9 +262,11 @@ export default function HomePage() {
             } else if (event.type === "sources_update") {
               setSources(event.sources);
             } else if (event.type === "results") {
+              receivedTerminal = true;
               setOpportunities(event.opportunities);
               setDroppedExpiredCount(event.droppedExpiredCount);
             } else if (event.type === "error") {
+              receivedTerminal = true;
               setErrorMsg(event.message);
             }
           } catch {
@@ -271,10 +274,27 @@ export default function HomePage() {
           }
         }
       }
+
+      if (!receivedTerminal) {
+        setErrorMsg(
+          "The scan timed out or the connection was interrupted. Try selecting fewer categories and searching again."
+        );
+      }
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : "Couldn't reach Opportunity Radar"
-      );
+      const raw = err instanceof Error ? err.message : "";
+      const lower = raw.toLowerCase();
+      if (
+        lower.includes("network") ||
+        lower.includes("failed to fetch") ||
+        lower.includes("abort") ||
+        lower.includes("body stream")
+      ) {
+        setErrorMsg(
+          "Connection interrupted while scanning. Please try again or narrow your categories."
+        );
+      } else {
+        setErrorMsg(raw || "Couldn't reach Opportunity Radar");
+      }
     } finally {
       setIsLoading(false);
     }

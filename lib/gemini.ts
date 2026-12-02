@@ -44,12 +44,30 @@ const FALLBACK_MODELS = [
   "gemini-3.8-flash",
 ];
 
+// Remember models that recently hit rate limits or reject response_format
+const openRouterCooldownUntil = new Map<string, number>();
+const openRouterNoJsonFormat = new Set<string>();
+
+function getOpenRouterReferer(): string {
+  if (process.env.NEXT_PUBLIC_APP_URL?.trim()) {
+    return process.env.NEXT_PUBLIC_APP_URL.trim();
+  }
+  if (process.env.VERCEL_URL?.trim()) {
+    return `https://${process.env.VERCEL_URL.trim()}`;
+  }
+  return "http://localhost:3000";
+}
+
 function getOpenRouterConfig(): { apiKey: string; models: string[] } | null {
   const apiKey = process.env.OPENROUTER_API_KEY?.trim();
   if (!apiKey) return null;
   const primary = process.env.OPENROUTER_MODEL?.trim() || "openrouter/free";
-  const models = Array.from(new Set([primary, ...OPENROUTER_FALLBACK_MODELS]));
-  return { apiKey, models };
+  const unique = Array.from(new Set([primary, ...OPENROUTER_FALLBACK_MODELS]));
+  const now = Date.now();
+  // Prefer models not currently in cooldown; keep cooled-down ones at the end as last resort
+  const ready = unique.filter((m) => (openRouterCooldownUntil.get(m) ?? 0) <= now);
+  const cooling = unique.filter((m) => (openRouterCooldownUntil.get(m) ?? 0) > now);
+  return { apiKey, models: [...ready, ...cooling] };
 }
 
 function getGeminiClient(): { ai: GoogleGenAI; models: string[] } {
@@ -112,12 +130,29 @@ function scheduleGeminiSlot(): Promise<void> {
   return next;
 }
 
-function parseRetryDelayMs(message: string): number | null {
+function parseRetryDelayMs(message: string, retryAfterHeader?: string | null): number | null {
+  if (retryAfterHeader) {
+    const asSeconds = Number(retryAfterHeader.trim());
+    if (Number.isFinite(asSeconds) && asSeconds > 0) {
+      return Math.min(Math.ceil(asSeconds * 1000), 15_000);
+    }
+    const asDate = Date.parse(retryAfterHeader);
+    if (!Number.isNaN(asDate)) {
+      const diff = asDate - Date.now();
+      if (diff > 0) {
+        return Math.min(diff, 15_000);
+      }
+    }
+  }
   const match = message.match(/retry in\s+([\d.]+)\s*s/i);
   if (!match) return null;
   const secs = Number(match[1]);
   if (!Number.isFinite(secs) || secs <= 0) return null;
-  return Math.min(Math.ceil(secs * 1000) + 500, 45_000);
+  return Math.min(Math.ceil(secs * 1000) + 500, 15_000);
+}
+
+function isFreeOpenRouterModel(model: string): boolean {
+  return model === "openrouter/free" || model.endsWith(":free");
 }
 
 async function generateJsonViaOpenRouter<T>(
@@ -125,14 +160,20 @@ async function generateJsonViaOpenRouter<T>(
   apiKey: string,
   models: string[]
 ): Promise<T> {
-  const rateLimitBackoffMs = [2500];
-  const transientBackoffMs = [2000, 4000];
+  const rateLimitBackoffMs = [2000, 4000];
+  const transientBackoffMs = [1500];
   let lastError: GeminiError | null = null;
+  let sawDailyFreeLimit = false;
 
   for (const model of models) {
+    // If OpenRouter already reported account-wide daily free limit, skip remaining :free models
+    if (sawDailyFreeLimit && isFreeOpenRouterModel(model)) {
+      continue;
+    }
+
     let rateAttempt = 0;
     let transientAttempt = 0;
-    let useJsonFormat = true;
+    let useJsonFormat = !openRouterNoJsonFormat.has(model);
 
     while (true) {
       await scheduleGeminiSlot();
@@ -158,11 +199,11 @@ async function generateJsonViaOpenRouter<T>(
           headers: {
             Authorization: `Bearer ${apiKey}`,
             "Content-Type": "application/json",
-            "HTTP-Referer": "http://localhost:3000",
+            "HTTP-Referer": getOpenRouterReferer(),
             "X-Title": "Opportunity Radar",
           },
           body: JSON.stringify(body),
-          signal: AbortSignal.timeout(45_000),
+          signal: AbortSignal.timeout(25_000),
         });
 
         if (!res.ok) {
@@ -179,25 +220,42 @@ async function generateJsonViaOpenRouter<T>(
             throw new GeminiError(402, errText);
           }
 
-          // Some free models reject response_format: json_object with 400; retry without it
+          // Some free models reject response_format: json_object with 400; remember and retry without it
           if (
             res.status === 400 &&
             useJsonFormat &&
             (lower.includes("response_format") || lower.includes("json_object"))
           ) {
+            openRouterNoJsonFormat.add(model);
             useJsonFormat = false;
             continue;
           }
 
           if (res.status === 404) {
-            lastError = new GeminiError(404, errText);
+            openRouterCooldownUntil.set(model, Date.now() + 5 * 60_000);
+            lastError = lastError ?? new GeminiError(404, errText);
             break;
           }
 
           if (res.status === 429) {
+            const isDailyFreeLimit =
+              lower.includes("free-models-per-day") ||
+              lower.includes("requests per day");
+
+            if (isDailyFreeLimit) {
+              sawDailyFreeLimit = true;
+              openRouterCooldownUntil.set(model, Date.now() + 5 * 60_000);
+              lastError = new GeminiError(402, errText);
+              break;
+            }
+
             if (rateAttempt < rateLimitBackoffMs.length) {
-              const delay =
-                parseRetryDelayMs(errText) ?? rateLimitBackoffMs[rateAttempt];
+              const headerDelay = parseRetryDelayMs(
+                errText,
+                res.headers.get("retry-after")
+              );
+              const jitter = Math.floor(Math.random() * 400);
+              const delay = (headerDelay ?? rateLimitBackoffMs[rateAttempt]) + jitter;
               rateAttempt++;
               console.warn(
                 `[OpenRouter] 429 on "${model}" (attempt ${rateAttempt}), retrying in ${delay}ms...`
@@ -205,6 +263,8 @@ async function generateJsonViaOpenRouter<T>(
               await sleep(delay);
               continue;
             }
+
+            openRouterCooldownUntil.set(model, Date.now() + 60_000);
             lastError = new GeminiError(429, errText);
             break;
           }
@@ -219,7 +279,7 @@ async function generateJsonViaOpenRouter<T>(
             continue;
           }
 
-          lastError = new GeminiError(res.status, errText);
+          lastError = lastError ?? new GeminiError(res.status, errText);
           break;
         }
 
@@ -251,7 +311,7 @@ async function generateJsonViaOpenRouter<T>(
           continue;
         }
 
-        lastError = new GeminiError(503, msg);
+        lastError = lastError ?? new GeminiError(503, msg);
         break;
       }
     }

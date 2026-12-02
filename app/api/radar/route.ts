@@ -50,6 +50,14 @@ export async function POST(req: NextRequest) {
         }
       };
 
+      const heartbeat = setInterval(() => {
+        try {
+          controller.enqueue(encoder.encode(": keepalive\n\n"));
+        } catch {
+          // Stream closed by client
+        }
+      }, 12_000);
+
       try {
         await runRadarPipeline(
           { lookingFor, profile, categories },
@@ -67,6 +75,7 @@ export async function POST(req: NextRequest) {
         }
         sendEvent({ type: "error", message: friendlyMessage });
       } finally {
+        clearInterval(heartbeat);
         try {
           controller.close();
         } catch {

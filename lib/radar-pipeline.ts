@@ -364,8 +364,8 @@ export async function runRadarPipeline(
   });
 
   const pageBatches: Array<typeof pagesToExtract> = [];
-  for (let i = 0; i < pagesToExtract.length; i += 5) {
-    pageBatches.push(pagesToExtract.slice(i, i + 5));
+  for (let i = 0; i < pagesToExtract.length; i += 6) {
+    pageBatches.push(pagesToExtract.slice(i, i + 6));
   }
 
   let succeededBatches = 0;
@@ -392,7 +392,7 @@ export async function runRadarPipeline(
         );
         return items;
       } catch (err) {
-        if (err instanceof GeminiError && err.status === 401) {
+        if (err instanceof GeminiError && (err.status === 401 || err.status === 402)) {
           throw err;
         }
         if (err instanceof GeminiError && err.status === 429) {
